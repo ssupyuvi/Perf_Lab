@@ -59,3 +59,23 @@ Targeted the minority `'failed'` state (~10% of the `transactions` table, `100,0
 | `pg_replication_slots` | `0` rows | Nothing pinning WAL segments |
 | `pg_stat_archiver` | `archived_count=0`, `failed_count=0` | No archiving backlog or failures |
 
+## Benchmark #4: Covering Indexes (`INCLUDE`) & `Index-Only Scans`
+
+Tested whether adding a covering B-Tree index (`ON (user_id) INCLUDE (amount, status)`) justifies its storage and write overhead for narrow point lookups on `transactions` (`1,000,000` rows, `~59 MB` heap), and measured what happens to `Heap Fetches` when updated rows clear the visibility map.
+
+### Query Performance & Visibility Map Impact
+
+| Scenario | Plan Chosen | `Heap Fetches` | Buffers (`shared hit`) | Execution Time |
+| :--- | :--- | :--- | :--- | :--- |
+| Baseline (`index_transactions_user_id`, `12 MB`) | `Index Scan` | N/A (heap always visited) | `10` | `0.134 ms` |
+| Covering index (`index_transactions_user_id_cov`, `40 MB`) | `Index Only Scan` | `0` | `4` | `0.024 ms` |
+| After `UPDATE` on 4 rows (`user_id = 42109`) | `Index Only Scan` | `8` | `8` | `0.052 ms` |
+
+### Key Takeaways
+* **Storage vs. latency trade-off:** The covering index consumed **`40 MB`** (more than 3× the `12 MB` single-column index and nearly 70% of the `~59 MB` heap) to shave **`0.110 ms`** off a 4-row point lookup—only worthwhile for wide range scans or high-QPS queries saturating `shared_buffers`.
+* **Visibility map dependency:** Updating just 4 rows cleared the all-visible bit on their heap pages, doubling buffer hits (`4` → `8`), bumping `Heap Fetches` from `0` to `8`, and pushing execution time from `0.024 ms` to `0.052 ms` (`+0.028 ms`).
+* **Index bloat watch:** `index_transactions_failed` also grew from `3104 kB` (Benchmark #3) to `6176 kB` under accumulated churn.
+
+### Action Taken
+Dropped `index_transactions_user_id_cov` (`DROP INDEX index_transactions_user_id_cov;`) to reclaim `40 MB` and prevent `INCLUDE (amount, status)` from blocking Heap-Only Tuple (HOT) updates in Benchmark #5.
+
